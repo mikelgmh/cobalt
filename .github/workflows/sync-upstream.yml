@@ -1,0 +1,31 @@
+name: Sync upstream (zImPatrick/cobalt)
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: meowing.de
+      - name: Merge upstream meowing.de branch
+        run: |
+          git remote add upstream https://github.com/zImPatrick/cobalt.git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch upstream meowing.de
+          if git merge upstream/meowing.de --no-edit; then
+            git push origin meowing.de
+            echo "Upstream synced."
+          else
+            echo "Merge conflict - likely upstream modified the root Dockerfile deleted in this fork. Sync skipped."
+            git merge --abort || true
+          fi
