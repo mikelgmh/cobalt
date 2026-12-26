@@ -146,7 +146,26 @@ export default function instagram(obj) {
 
         let embedData = JSON.parse(data?.match(/"init",\[\],\[(.*?)\]\],/)[1]);
 
-        if (!embedData || !embedData?.contextJSON) return false;
+        if (!embedData) return false;
+
+        if (!embedData.contextJSON) {
+            // non-rich single-image embeds omit contextJSON and inline the image directly in the HTML
+            const embedTag = data.match(/<div\b[^>]*\bclass="[^"]*\bEmbed\b[^"]*"[^>]*>/)?.[0];
+            if (!embedData.isRichEmbed && !embedData.isSidecar && embedTag?.includes('data-media-type="GraphImage"')) {
+                const imageTag = data.match(/<img\b[^>]*\bclass="[^"]*\bEmbeddedMediaImage\b[^"]*"[^>]*>/)?.[0];
+                const imageUrl = imageTag?.match(/\bsrc="([^"]+)"/)?.[1]?.replaceAll('&amp;', '&');
+                if (imageUrl) {
+                    return {
+                        gql_data: {
+                            shortcode_media: {
+                                display_url: imageUrl,
+                            },
+                        },
+                    };
+                }
+            }
+            return false;
+        }
 
         embedData = JSON.parse(embedData.contextJSON);
         if (embedData.context.copyright_blocked) return;
@@ -186,7 +205,7 @@ export default function instagram(obj) {
                 'X-FB-LSD': lsd,
                 'X-CSRFToken': csrf,
                 'X-Bloks-Version-Id': getObjectFromEntries('WebBloksVersioningID', html)?.versioningID,
-                'x-asbd-id': 129477,
+                'x-asbd-id': 359341,
                 cookie: anon_cookie
             },
             body: {
@@ -236,7 +255,7 @@ export default function instagram(obj) {
                     __relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider: true,
                 }),
                 server_timestamps: true,
-                doc_id: '28077897148546091'
+                doc_id: '29641731862165017'
             }).toString()
         });
 
@@ -244,6 +263,41 @@ export default function instagram(obj) {
         if (!json) return;
 
         return json?.data?.xdt_api__v1__media__shortcode__web_info?.items[0];
+    }
+
+    async function requestGQLThroughRouteDefinition(id, cookie) {
+        const { headers, body } = await getGQLParams(id);
+
+        const req = await fetch('https://www.instagram.com/ajax/route-definition/', {
+            method: 'POST',
+            dispatcher,
+            headers: {
+                ...embedHeaders,
+                ...headers,
+                cookie,
+                'content-type': 'application/x-www-form-urlencoded',
+                'X-Ig-D': 'www',
+                'X-Ig-Max-Touch-Points': 0,
+            },
+            body: new URLSearchParams({
+                'route_url': `/p/${id}/`,
+                trace_policy: 'polaris.postPage',
+                ...body,
+            }),
+        });
+        
+        const content = await req.text();
+        const chunks = content.split("for (;;);");
+        
+        let parsedPreloaderChunk;
+        for (const chunk of chunks) {
+            if (chunk.includes("xig_polaris_media\":{") && chunk.includes(id)) {
+                // this is probably the right chunk
+                parsedPreloaderChunk = JSON.parse(chunk);
+            }
+        }
+
+        return parsedPreloaderChunk?.result?.result?.data?.xig_polaris_media?.if_not_gated_logged_out;
     }
 
     async function getErrorContext(id) {
@@ -297,13 +351,13 @@ export default function instagram(obj) {
         return { error: "fetch.empty" };
     }
 
-    function extractOldPost(data, id, alwaysProxy) {
+    async function extractOldPost(data, id, alwaysProxy) {
         const shortcodeMedia = data?.gql_data?.shortcode_media || data?.gql_data?.xdt_shortcode_media;
         const sidecar = shortcodeMedia?.edge_sidecar_to_children;
 
         if (sidecar) {
-            const picker = sidecar.edges.filter(e => e.node?.display_url)
-                .map((e, i) => {
+            const picker = await Promise.all(sidecar.edges.filter(e => e.node?.display_url)
+                .map(async (e, i) => {
                     // if extracted from HTML embed, the first GraphVideo node from a "multipost" post sometimes
                     // reports `is_video` without a `video_url`. this also breaks the official Instagram "multipost" embed.
                     const type = e.node?.is_video && e.node?.video_url ? "video" : "photo";
@@ -317,27 +371,31 @@ export default function instagram(obj) {
 
                     let itemExt = type === "video" ? "mp4" : "jpg";
 
-                    let proxyFile;
-                    if (alwaysProxy) proxyFile = createStream({
+                    let thumbPromise = createStream({
+                        service: "instagram",
+                        type: "proxy",
+                        url: e.node?.display_url,
+                        filename: `instagram_${id}_${i + 1}.jpg`
+                    });
+
+                    let proxyFilePromise;
+                    if (alwaysProxy) proxyFilePromise = createStream({
                         service: "instagram",
                         type: "proxy",
                         url,
                         filename: `instagram_${id}_${i + 1}.${itemExt}`
                     });
 
+                    const [ thumb, proxyFile ] = await Promise.all([ thumbPromise, proxyFilePromise ]);
+
                     return {
                         type,
                         url: proxyFile || url,
                         /* thumbnails have `Cross-Origin-Resource-Policy`
                         ** set to `same-origin`, so we need to proxy them */
-                        thumb: createStream({
-                            service: "instagram",
-                            type: "proxy",
-                            url: e.node?.display_url,
-                            filename: `instagram_${id}_${i + 1}.jpg`
-                        })
+                        thumb: thumb,
                     }
-                });
+                }));
 
             if (picker.length) return { picker }
         }
@@ -359,11 +417,11 @@ export default function instagram(obj) {
         }
     }
 
-    function extractNewPost(data, id, alwaysProxy) {
+    async function extractNewPost(data, id, alwaysProxy) {
         const carousel = data.carousel_media;
         if (carousel) {
-            const picker = carousel.filter(e => e?.image_versions2)
-                .map((e, i) => {
+            const picker = await Promise.all(carousel.filter(e => e?.image_versions2)
+                .map(async (e, i) => {
                     const type = e.video_versions ? "video" : "photo";
                     const imageUrl = e.image_versions2.candidates[0].url;
 
@@ -375,27 +433,31 @@ export default function instagram(obj) {
                         url = video.url;
                     }
 
-                    let proxyFile;
-                    if (alwaysProxy) proxyFile = createStream({
+                    let thumbPromise = createStream({
+                        service: "instagram",
+                        type: "proxy",
+                        url: imageUrl,
+                        filename: `instagram_${id}_${i + 1}.jpg`
+                    });
+                    
+                    let proxyFilePromise;
+                    if (alwaysProxy) proxyFilePromise = createStream({
                         service: "instagram",
                         type: "proxy",
                         url,
                         filename: `instagram_${id}_${i + 1}.${itemExt}`
                     });
 
+                    const [ thumb, proxyFile ] = await Promise.all([ thumbPromise, proxyFilePromise ]);
+
                     return {
                         type,
                         url: proxyFile || url,
                         /* thumbnails have `Cross-Origin-Resource-Policy`
                         ** set to `same-origin`, so we need to always proxy them */
-                        thumb: createStream({
-                            service: "instagram",
-                            type: "proxy",
-                            url: imageUrl,
-                            filename: `instagram_${id}_${i + 1}.jpg`
-                        })
+                        thumb: thumb,
                     }
-                });
+                }));
 
             if (picker.length) return { picker }
         } else if (data.video_versions) {
@@ -438,6 +500,10 @@ export default function instagram(obj) {
             if (media_id && !hasData(data)) data = await requestMobileApi(media_id);
             if (media_id && cookie && !hasData(data)) data = await requestMobileApi(media_id, { cookie });
 
+            // web app via navigation
+            if (!hasData(data)) data = await requestGQLThroughRouteDefinition(id);
+            if (!hasData(data) && cookie) data = await requestGQLThroughRouteDefinition(id, cookie);
+
             // web app graphql api (no cookie, cookie)
             if (!hasData(data)) data = await requestGQL(id);
             if (!hasData(data) && cookie) data = await requestGQL(id, cookie);
@@ -452,9 +518,9 @@ export default function instagram(obj) {
         }
 
         if (data?.gql_data) {
-            result = extractOldPost(data, id, alwaysProxy)
+            result = await extractOldPost(data, id, alwaysProxy)
         } else {
-            result = extractNewPost(data, id, alwaysProxy)
+            result = await extractNewPost(data, id, alwaysProxy)
         }
 
         if (result) return result;
